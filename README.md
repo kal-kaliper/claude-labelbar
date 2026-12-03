@@ -18,7 +18,7 @@ the network or writes outside the app (see "Security" below).
 - **Expand by hovering:** move the pointer onto the notch; no click. The strip
   stays open while the pointer is anywhere between the top of the screen and the
   bottom of the strip, so diagonal moves to a far pill don't close it. It closes
-  shortly after you leave.
+  the moment you leave.
 - **Pin it open:** ⌃⌥Space toggles "always expanded" (also in the tray menu).
 - **Pills:** one per session, in launch order, wrapping onto more rows as
   needed; names are never truncated. The label is the session's `/rename` name;

@@ -326,7 +326,6 @@ final class NotchStrip: NSObject {
     static let previewKey = "transcriptPreview"
     /// Timings, in one place to tune. Our own design choices.
     private static let hoverDelay: TimeInterval = 0.05
-    private static let collapseDelay: TimeInterval = 0.4
     private static let expandDuration: TimeInterval = 0.10
     private static let collapseDuration: TimeInterval = 0.12
     private static let screenMargin: CGFloat = 16
@@ -609,16 +608,13 @@ final class NotchStrip: NSObject {
         relocate(force: false)
         let p = NSEvent.mouseLocation
         if hoverExpanded {
-            if inShape(p) {
-                collapseWork?.cancel(); collapseWork = nil
-            } else if collapseWork == nil {
-                schedule(&collapseWork, after: Self.collapseDelay) { [weak self] in
-                    guard let self else { return }
-                    self.collapseWork = nil
-                    guard !self.menuOpen, !self.inShape(NSEvent.mouseLocation) else { return }
-                    self.hoverExpanded = false
-                    self.applyShape(animated: true)
-                }
+            // Leaving the keep-open zone hides the strip at once: no delay and
+            // no collapse animation. The zone already spans the menu-bar band
+            // above the strip, so diagonal moves toward a far pill stay inside.
+            collapseWork?.cancel(); collapseWork = nil
+            if !inShape(p) {
+                hoverExpanded = false
+                applyShape(animated: false)
             }
         } else {
             if inHotZone(p) {
