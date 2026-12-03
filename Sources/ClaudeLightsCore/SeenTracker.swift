@@ -24,32 +24,13 @@ public enum SeenTracker {
     ///
     /// Window granularity is not enough: a split window shows several panes
     /// at once, so every session in it would be marked read together even
-    /// though only one was focused. Require the session's own pane to be its
-    /// window's active pane. A session with no pane id is never focused —
-    /// the conservative choice, matching the frontmost-tty check.
-    public static func focusedIds(sessions: [Session],
-                                  focusedSessionName: String?,
-                                  activeWindows: Set<String>,
-                                  activePaneIds: Set<String>) -> Set<String> {
-        guard let focusedSessionName else { return [] }
-        var result = Set<String>()
-        for session in sessions {
-            guard session.tmuxSession == focusedSessionName,
-                  let window = session.tmuxWindow,
-                  activeWindows.contains(focusedSessionName + ":" + window),
-                  let pane = session.tmuxPane,
-                  activePaneIds.contains(pane) else { continue }
-            result.insert(session.id)
-        }
-        return result
-    }
-
-    /// Ids of herdr sessions in herdr's focused pane. The caller passes nil
-    /// unless the frontmost terminal tab is a herdr client, mirroring the
-    /// frontmost-tty requirement for tmux.
-    public static func herdrFocusedIds(sessions: [Session],
-                                       focusedPaneId: String?) -> Set<String> {
-        guard let focusedPaneId else { return [] }
-        return Set(sessions.filter { $0.herdrPane == focusedPaneId }.map(\.id))
+    /// though only one was focused. `focusedPaneIds` holds only the focused
+    /// pane of the window the focused client shows (ids, so grouped sessions
+    /// cannot confuse it; see `TmuxJump.focusedPaneIds`). A session with no
+    /// pane id is never focused, the conservative choice.
+    public static func focusedIds(sessions: [Session], focusedPaneIds: Set<String>) -> Set<String> {
+        Set(sessions.compactMap { session in
+            session.tmuxPane.flatMap { focusedPaneIds.contains($0) ? session.id : nil }
+        })
     }
 }

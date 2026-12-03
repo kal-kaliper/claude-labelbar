@@ -8,14 +8,11 @@ final class Poller {
     /// Injected by the app: bundle id of the frontmost terminal, else nil.
     var frontmostTerminalBundleID: () -> String? = { nil }
 
-    private let queue = DispatchQueue(label: "me.honghao.claudelights.poller")
+    private let queue = DispatchQueue(label: "local.claudelabelbar.poller")
     private var timer: DispatchSourceTimer?
     private var watcher: RegistryWatcher?
     private var previous: [String: LightState]?
-    // Demo/testing hook: pre-seed the seen set so dimmed green is showable.
-    private var seen: Set<String> = Set(
-        (ProcessInfo.processInfo.environment["CLAUDE_LIGHTS_DEMO_SEEN_IDS"] ?? "")
-            .split(separator: ",").map(String.init))
+    private var seen: Set<String> = []
     private var titles: [String: String] = [:]
     private var titleScanned: Set<String> = []
 
@@ -64,23 +61,17 @@ final class Poller {
         titleScanned.formIntersection(all)
     }
 
-    /// tty of the frontmost tab/session of the frontmost terminal, via its
-    /// AppleScript interface. Only iTerm2 and Apple Terminal expose it; other
-    /// terminals (incl. VS Code) return nil, so their sessions are never
-    /// auto-marked seen — the conservative choice.
+    /// tty of the frontmost tab/session of the frontmost terminal, via the
+    /// in-process AppleScript runner. Only iTerm2 and Apple Terminal expose
+    /// it; other terminals (incl. VS Code) return nil, so their sessions are
+    /// never auto-marked seen, the conservative choice. Also nil when the
+    /// runner is busy (e.g. mid-jump): the next poll tries again.
     private func focusedTerminalTTY(bundleID: String) -> String? {
-        let script: String
-        switch bundleID {
-        case "com.googlecode.iterm2":
-            script = "tell application \"iTerm2\" to get tty of current session of current window"
-        case "com.apple.Terminal":
-            script = "tell application \"Terminal\" to get tty of selected tab of front window"
-        default:
-            return nil
-        }
-        let out = Shell.run("/usr/bin/osascript", ["-e", script])?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (out?.isEmpty == false) ? out : nil
+        guard let terminal = AppleScriptRunner.Terminal(rawValue: bundleID),
+              let out = AppleScriptRunner.shared.readIfIdle(.frontTTY, in: terminal)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !out.isEmpty else { return nil }
+        return out
     }
 
     private func poll() {
@@ -88,15 +79,14 @@ final class Poller {
         if !FileManager.default.fileExists(atPath: SessionRegistry.defaultDir.path) {
             error = "Claude Code session registry not found (~/.claude/sessions)"
         }
-        // The usage probe is a real claude process; it must not show as a dot.
-        let records = SessionRegistry.load().filter { !UsageProbe.isProbe($0) }
+        let records = SessionRegistry.load()
 
         let pids = records.compactMap {
             $0.kind == "interactive" || $0.kind == "bg" ? $0.pid : nil
         }
         var pidTtys: [Int: String] = [:]
         if !pids.isEmpty,
-           let psOut = Shell.run("/bin/ps", ["-o", "pid=,tty=", "-p",
+           let psOut = Shell.run(.ps, ["-o", "pid=,tty=", "-p",
                                              pids.map(String.init).joined(separator: ",")]) {
             pidTtys = TmuxMapper.parsePidTtys(psOut)
         }
@@ -106,40 +96,18 @@ final class Poller {
             panes = TmuxMapper.parsePanes(panesOut)
         }
 
-        // Visibility: a session in the focused pane of the active window of
-        // an attached client, while a terminal is frontmost. Used for
-        // seen-tracking (greens) and notification silencing (reds).
-        var activeWindows = Set<String>()
-        var clients: [TmuxClient] = []
-        if let clientsOut = Tmux.run(["list-clients", "-F", TmuxMapper.clientsFormat]),
-           let windowsOut = Tmux.run(["list-windows", "-a", "-F", TmuxMapper.windowsFormat]) {
-            clients = TmuxMapper.parseClients(clientsOut)
-            activeWindows = TmuxMapper.parseActiveAttachedWindows(
-                attachedSessions: Set(clients.map(\.sessionName)), windowsOutput: windowsOut)
-        }
-        // A window that is the active window of some attached tmux session is
-        // only a *candidate* for being on screen; the user might be on another
-        // tab. Resolve the truly-focused tab (one AppleScript call) only when
-        // such a candidate exists, to avoid polling the terminal needlessly.
-        let hasCandidate = clients.contains { client in
-            activeWindows.contains { $0.hasPrefix(client.sessionName + ":") }
-        }
-        // herdr: its focused agent pane is the candidate; it is on screen only
-        // when the frontmost tab is the one running the herdr client.
-        // Skipped unless that pane holds one of our sessions, so a running
-        // herdr with no claude in focus costs no osascript or ps per poll.
-        let herdrAgents = Herdr.agents()
-        let sessionIds = Set(records.compactMap(\.sessionId))
-        let herdrFocused = herdrAgents.first {
-            $0.isFocused && $0.sessionId.map(sessionIds.contains) == true
-        }?.paneId
-        var focusedSessionName: String?
-        var focusedHerdrPane: String?
-        if hasCandidate || herdrFocused != nil, let bundleID = frontmostTerminalBundleID(),
-           let tty = focusedTerminalTTY(bundleID: bundleID) {
-            focusedSessionName = clients.first { $0.tty == tty }?.sessionName
-            if herdrFocused != nil, Herdr.clientTtys().contains(tty) {
-                focusedHerdrPane = herdrFocused
+        // Visibility: the focused pane of the window shown by the client whose
+        // terminal tab is frontmost. Matched by pane id, so grouped sessions
+        // cannot confuse it. Used for seen-tracking (greens) and notification
+        // silencing (reds). The terminal is asked (one AppleScript call) only
+        // when a tmux client exists and a terminal is frontmost.
+        var focusedPaneIds = Set<String>()
+        if let clientsOut = Tmux.run(["list-clients", "-F", TmuxMapper.clientsFormat]) {
+            let clients = TmuxMapper.parseClients(clientsOut)
+            if !clients.isEmpty, let bundleID = frontmostTerminalBundleID() {
+                focusedPaneIds = TmuxJump.focusedPaneIds(
+                    focusedTTY: focusedTerminalTTY(bundleID: bundleID),
+                    clients: clients, panes: panes)
             }
         }
         // Sessions with no transcript yet (still starting, nothing said).
@@ -153,25 +121,20 @@ final class Poller {
         // First pass merges twin records (bg + interactive) per sessionId,
         // so visibility and seen sampling use the merged truth.
         let base = SessionBuilder.build(records: records, pidTtys: pidTtys, panes: panes,
-                                        newIds: newIds, herdrAgents: herdrAgents)
+                                        newIds: newIds)
         let all = Set(base.map(\.id))
         let greens = Set(base.filter { $0.light == .green }.map(\.id))
-        // On screen means: the focused tmux session, its active window, and
-        // that window's active pane — a split window shows several panes at
-        // once, but only the focused one has been read.
-        let visible = SeenTracker.focusedIds(sessions: base,
-                                             focusedSessionName: focusedSessionName,
-                                             activeWindows: activeWindows,
-                                             activePaneIds: TmuxMapper.activePaneIds(panes))
-            .union(SeenTracker.herdrFocusedIds(sessions: base, focusedPaneId: focusedHerdrPane))
+        // On screen means the focused pane of the shown window: a split window
+        // shows several panes at once, but only the focused one has been read.
+        let visible = SeenTracker.focusedIds(sessions: base, focusedPaneIds: focusedPaneIds)
         seen = SeenTracker.update(seen: seen, greens: greens, visible: visible, all: all)
         refreshTitles(records: records, all: all)
 
         var sessions = SessionBuilder.build(records: records, pidTtys: pidTtys, panes: panes,
                                             seenIds: seen, titles: titles, visibleIds: visible,
-                                            newIds: newIds, herdrAgents: herdrAgents)
+                                            newIds: newIds)
         if !sessions.isEmpty,
-           let psOut = Shell.run("/bin/ps", ProcessTable.psArguments) {
+           let psOut = Shell.run(.ps, ProcessTable.psArguments) {
             let procs = ProcessTable.parse(psOut)
             for i in sessions.indices {
                 sessions[i].backgroundTasks = procs.claudeCommandCount(claudePid: sessions[i].pid)

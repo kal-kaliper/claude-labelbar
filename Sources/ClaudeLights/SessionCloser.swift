@@ -2,7 +2,7 @@ import AppKit
 import ClaudeLightsCore
 
 /// Closes a session: stops its Claude process(es) and the commands they
-/// started, then removes Claude's own tmux/herdr pane or terminal tab.
+/// started, then removes Claude's own tmux pane or terminal tab.
 /// Blocking (waits up to `grace` for exits) — call off the main thread.
 final class SessionCloser {
     private let grace: TimeInterval = 3
@@ -16,7 +16,7 @@ final class SessionCloser {
         // Collect command groups before signalling Claude: once it exits its
         // children are re-parented to launchd and no longer findable by parent.
         var groups: [Int32] = []
-        if !pids.isEmpty, let psOut = Shell.run("/bin/ps", ProcessTable.psArguments) {
+        if !pids.isEmpty, let psOut = Shell.run(.ps, ProcessTable.psArguments) {
             let procs = ProcessTable.parse(psOut)
             groups = pids.flatMap { procs.claudeCommandGroups(claudePid: $0) }.map(Int32.init)
         }
@@ -58,8 +58,6 @@ final class SessionCloser {
         case .tmuxPane(let id):
             // Fails harmlessly when the pane already died with Claude.
             Tmux.run(["kill-pane", "-t", id])
-        case .herdrPane(let id):
-            Herdr.run(["pane", "close", id])
         case .terminalTab(let tty):
             // Only the tab whose tty matched — never a fallback tab.
             _ = closeITermSession(tty: tty) || closeAppleTerminalTab(tty: tty)
@@ -68,48 +66,15 @@ final class SessionCloser {
         }
     }
 
+    /// Same contract as the focus scripts: runs only if the app is up,
+    /// true only when the script found the tty. Blocks this (non-main) thread.
     private func closeITermSession(tty: String) -> Bool {
-        runScript(bundleId: "com.googlecode.iterm2", script: """
-        tell application "iTerm2"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    repeat with s in sessions of t
-                        if tty of s is "\(tty)" then
-                            close s
-                            return "ok"
-                        end if
-                    end repeat
-                end repeat
-            end repeat
-        end tell
-        return "not found"
-        """)
+        AppleScriptRunner.shared.call(.close, in: .iTerm, argument: tty)
     }
 
     /// Terminal's AppleScript cannot close a single tab, only a window: close
     /// the window when the tab is its only one, else leave the tab open.
     private func closeAppleTerminalTab(tty: String) -> Bool {
-        runScript(bundleId: "com.apple.Terminal", script: """
-        tell application "Terminal"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    if tty of t is "\(tty)" then
-                        if (count of tabs of w) is 1 then close w
-                        return "ok"
-                    end if
-                end repeat
-            end repeat
-        end tell
-        return "not found"
-        """)
-    }
-
-    /// Same contract as Jumper's focus scripts: runs only if the app is up,
-    /// true only when the script found the tty.
-    private func runScript(bundleId: String, script: String) -> Bool {
-        guard NSWorkspace.shared.runningApplications
-            .contains(where: { $0.bundleIdentifier == bundleId }) else { return false }
-        let out = Shell.run("/usr/bin/osascript", ["-e", script])
-        return out?.trimmingCharacters(in: .whitespacesAndNewlines) == "ok"
+        AppleScriptRunner.shared.call(.close, in: .appleTerminal, argument: tty)
     }
 }

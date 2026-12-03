@@ -3,14 +3,20 @@ import XCTest
 
 final class TmuxMapperTests: XCTestCase {
     let sep = TmuxMapper.sep
-    lazy var panesFixture = "/dev/ttys001\(sep)main\(sep)0\(sep)%0\(sep)1\n/dev/ttys004\(sep)main\(sep)1\(sep)%1\(sep)1\n/dev/ttys007\(sep)work session\(sep)2\(sep)%5\(sep)0\n"
+    private func paneLine(_ tty: String, _ s: String, _ w: String, _ p: String, _ a: String) -> String {
+        [tty, s, w, p, a, "0", "@\(w)", "", "1"].joined(separator: sep)
+    }
+    lazy var panesFixture = [paneLine("/dev/ttys001", "main", "0", "%0", "1"),
+                             paneLine("/dev/ttys004", "main", "1", "%1", "1"),
+                             paneLine("/dev/ttys007", "work session", "2", "%5", "0")].joined(separator: "\n") + "\n"
     let psFixture = "  783 ttys001\n 9895 ??\n12345 ttys007\n"
 
     func testParsePanes() {
         let panes = TmuxMapper.parsePanes(panesFixture)
         XCTAssertEqual(panes.count, 3)
         XCTAssertEqual(panes[0], TmuxPane(tty: "/dev/ttys001", sessionName: "main", windowIndex: "0",
-                                          paneId: "%0", isActive: true))
+                                          paneId: "%0", isActive: true, paneIndex: "0",
+                                          windowId: "@0", sessionGroup: "", windowActive: true))
         XCTAssertEqual(panes[2].sessionName, "work session")
     }
 
@@ -30,7 +36,7 @@ final class TmuxMapperTests: XCTestCase {
     }
 
     func testParseClients() {
-        let out = "/dev/ttys002\(sep)501\(sep)main\n/dev/ttys009\(sep)733\(sep)work session\n"
+        let out = "/dev/ttys002\(sep)501\(sep)main\(sep)10\n/dev/ttys009\(sep)733\(sep)work session\(sep)20\n"
         let clients = TmuxMapper.parseClients(out)
         XCTAssertEqual(clients.count, 2)
         XCTAssertEqual(clients[0].tty, "/dev/ttys002")
@@ -39,28 +45,7 @@ final class TmuxMapperTests: XCTestCase {
         XCTAssertEqual(clients[1].pid, 733)
         XCTAssertEqual(clients[1].sessionName, "work session")
         XCTAssertEqual(TmuxMapper.parseClients("").count, 0)
-        XCTAssertEqual(TmuxMapper.parseClients("/dev/ttys002\(sep)bad\(sep)main\n").count, 0)
-    }
-
-    func testParseActiveAttachedWindows() {
-        let windows = "main\(sep)0\(sep)0\nmain\(sep)1\(sep)1\nother\(sep)2\(sep)1\n"
-        let active = TmuxMapper.parseActiveAttachedWindows(attachedSessions: ["main"],
-                                                           windowsOutput: windows)
-        // main:1 is active in an attached session; other:2 is active but detached.
-        XCTAssertEqual(active, ["main:1"])
-    }
-
-    func testAttachCommandQuotesSessionNames() {
-        XCTAssertEqual(
-            TmuxMapper.attachCommand(tmuxPath: "/opt/homebrew/bin/tmux", session: "main"),
-            "/opt/homebrew/bin/tmux attach -t 'main'")
-        XCTAssertEqual(
-            TmuxMapper.attachCommand(tmuxPath: "/usr/local/bin/tmux", session: "work session"),
-            "/usr/local/bin/tmux attach -t 'work session'")
-        // Single quotes in the name must not break out of the shell quoting.
-        XCTAssertEqual(
-            TmuxMapper.attachCommand(tmuxPath: "/usr/bin/tmux", session: "it's"),
-            "/usr/bin/tmux attach -t 'it'\\''s'")
+        XCTAssertEqual(TmuxMapper.parseClients("/dev/ttys002\(sep)bad\(sep)main\(sep)1\n").count, 0)
     }
 
     func testEmptyInputs() {

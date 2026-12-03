@@ -51,10 +51,6 @@ public struct AgentRecord: Decodable, Equatable, Sendable {
 
 public enum SessionRegistry {
     public static var defaultDir: URL {
-        // Override hook for demos and testing.
-        if let override = ProcessInfo.processInfo.environment["CLAUDE_LIGHTS_SESSIONS_DIR"] {
-            return URL(fileURLWithPath: override)
-        }
         return URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/sessions")
     }
 

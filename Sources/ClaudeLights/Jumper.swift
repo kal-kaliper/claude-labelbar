@@ -1,258 +1,158 @@
 import AppKit
 import ClaudeLightsCore
 
+/// Brings a session's terminal tab to the front.
+///
+/// `jump(to:)` returns immediately: all work (tmux, `ps`, AppleScript) runs on
+/// `work`, a serial queue, and the AppleScript itself on AppleScriptRunner's
+/// dedicated thread. The terminal app is activated as soon as its bundle is
+/// known, in parallel with the tab selection, so it comes forward at once.
 final class Jumper {
-    func jump(to session: Session) {
-        if let pane = session.herdrPane, Herdr.available {
-            jumpToHerdr(pane: pane)
-            return
+    private let work = DispatchQueue(label: "ClaudeLabelBar.Jumper", qos: .userInitiated)
+    /// tty -> bundle id of the GUI app hosting it. Only touched on `work`.
+    private var hostCache: [String: String] = [:]
+    private var lastTerminal: AppleScriptRunner.Terminal?
+
+    /// `completion` runs on the main queue with the terminal's bundle id when
+    /// the focus script answered ok or a new window was opened (never for the
+    /// activate-only fallbacks).
+    func jump(to session: Session, completion: ((String) -> Void)? = nil) {
+        work.async { [self] in
+            if let bundle = perform(session), let completion {
+                DispatchQueue.main.async { completion(bundle) }
+            }
         }
-        guard Tmux.available,
-              let tmuxSession = session.tmuxSession,
-              let window = session.tmuxWindow else {
+    }
+
+    init() {
+        // Compile the focus scripts and prime Automation before the first
+        // click (only for terminals that are running).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { AppleScriptRunner.shared.warmUp() }
+    }
+
+    // MARK: Work (runs on `work`)
+
+    /// Returns the bundle id of the terminal that was focused or given a new
+    /// window, or nil when only a fallback activation happened.
+    private func perform(_ session: Session) -> String? {
+        guard Tmux.available, session.tmuxSession != nil || session.tmuxPane != nil else {
             // Not in tmux: claude runs directly in a terminal tab, so its own
             // tty is that tab's tty — focus it the same tty-matching way.
-            if let tty = session.tty, focusTab(tty: tty) { return }
-            activateTerminal()
-            return
+            if let tty = session.tty, let bundle = focus(tty: tty, pid: session.pid).scripted { return bundle }
+            activateFallback()
+            return nil
         }
-        // Make the claude window/pane current inside its tmux session.
-        Tmux.run(["select-window", "-t", "\(tmuxSession):\(window)"])
-        if let paneId = session.tmuxPane {
-            Tmux.run(["select-pane", "-t", paneId])
-        }
-
-        // Find (or retarget) the client that shows this tmux session.
+        // One query each for clients and panes. Targets are tmux's stable
+        // ids (%pane, @window), never names; a grouped session lists the
+        // same pane once per member session.
         let clients = TmuxMapper.parseClients(
             Tmux.run(["list-clients", "-F", TmuxMapper.clientsFormat]) ?? "")
-        guard !clients.isEmpty else {
-            // Every terminal window is gone: offer to open one attached here.
-            offerToOpenWindow(attachingTo: tmuxSession)
-            return
+        let panes = TmuxMapper.parsePanes(
+            Tmux.run(["list-panes", "-a", "-F", TmuxMapper.panesFormat]) ?? "")
+        switch TmuxJump.plan(paneId: session.tmuxPane, fallbackSession: session.tmuxSession,
+                             fallbackWindowIndex: session.tmuxWindow, clients: clients, panes: panes) {
+        case .gone:
+            activateFallback()
+            return nil
+        case .focusClient(let client, let windowTarget, let paneId):
+            // The client's own session prefix picks the right grouped view.
+            Tmux.run(["select-window", "-t", windowTarget])
+            Tmux.run(["select-pane", "-t", paneId])
+            let result = focus(tty: client.tty, pid: client.pid)
+            if !result.handled { activateFallback() }
+            return result.scripted
+        case .attachNew(let tmuxSession, let windowId, let paneId):
+            // Nobody shows this window (terminal closed, not yet re-attached):
+            // never hijack another client; open a fresh terminal window.
+            Tmux.run(["select-window", "-t", "\(tmuxSession):\(windowId)"])
+            Tmux.run(["select-pane", "-t", paneId])
+            return openNewWindow(session: tmuxSession, windowId: windowId, paneId: paneId, otherClients: clients)
         }
-        var host: TmuxClient?
-        if let attached = clients.first(where: { $0.sessionName == tmuxSession }) {
-            host = attached
-        } else if let any = clients.first {
-            // No client shows this session: retarget one onto it.
-            Tmux.run(["switch-client", "-c", any.tty, "-t", "\(tmuxSession):\(window)"])
-            host = any
-        }
-
-        if let host {
-            // VS Code hosts all integrated terminals in one shared pty-host
-            // process, so a tty can't select a window — the workspace folder
-            // (the session's cwd) is the window key instead.
-            if let app = guiApp(abovePid: Int32(host.pid)),
-               app.bundleIdentifier == "com.microsoft.VSCode" {
-                focusVSCodeWindow(cwd: session.cwd, app: app)
-                return
-            }
-            // Focus the exact terminal window/tab hosting that client's tty.
-            if focusTab(tty: host.tty) { return }
-        }
-        activateTerminal()
     }
 
-    /// herdr: focus the pane inside herdr (switching its workspace/tab), then
-    /// bring forward the terminal tab running a herdr client — claude's own
-    /// tty is a herdr pty that no terminal tab shows.
-    private func jumpToHerdr(pane: String) {
-        Herdr.run(["agent", "focus", pane])
-        let ttys = Herdr.clientTtys()
-        guard !ttys.isEmpty else {
-            // The herdr server outlives its terminal window: offer a new one.
-            // Focus was set above, so the client opens on this pane.
-            offerToOpenHerdrWindow()
-            return
+    private func openNewWindow(session: String, windowId: String, paneId: String,
+                               otherClients: [TmuxClient]) -> String? {
+        guard let tmuxPath = Tmux.path else { return nil }
+        let command = TmuxJump.attachCommand(tmuxPath: tmuxPath, session: session,
+                                             windowId: windowId, paneId: paneId)
+        // Same terminal as the other clients if any, else the last one we
+        // used, else a running one, else Terminal.
+        var terminal: AppleScriptRunner.Terminal?
+        if let other = otherClients.first, let id = hostBundleId(tty: other.tty, pid: other.pid) {
+            terminal = AppleScriptRunner.Terminal(rawValue: id)
         }
-        for tty in ttys where focusTab(tty: tty) { return }
-        fallbackActivate()
+        terminal = terminal ?? lastTerminal
+            ?? AppleScriptRunner.Terminal.allCases.first(where: AppleScriptRunner.isRunning)
+            ?? .appleTerminal
+        if let terminal, AppleScriptRunner.shared.call(.newWindow, in: terminal, argument: command) {
+            lastTerminal = terminal
+            return terminal.rawValue
+        }
+        activateFallback()
+        return nil
     }
 
-    /// Focuses the terminal window/tab whose tty matches. Tries iTerm2 then
-    /// Apple Terminal — each matches by tty, so only the real host says "ok".
-    private func focusTab(tty: String) -> Bool {
-        focusITermTab(tty: tty) || focusAppleTerminalTab(tty: tty)
+    /// Activates the host app right away, then selects the tab by tty with
+    /// the host's script first, the other terminal only if not found.
+    /// `scripted` is the terminal's bundle id when the script found the tab;
+    /// `handled` is also true when the host app (even an unscriptable one)
+    /// was at least brought forward.
+    private func focus(tty: String, pid: Int) -> (handled: Bool, scripted: String?) {
+        let key = "\(pid):\(tty)"
+        let hostBundle = hostBundleId(tty: tty, pid: pid)
+        var activated = false
+        if let hostBundle,
+           let app = NSRunningApplication.runningApplications(withBundleIdentifier: hostBundle).first {
+            activate(app)
+            activated = true
+        }
+        let known = hostBundle.flatMap(AppleScriptRunner.Terminal.init(rawValue:))
+        let order = (known.map { [$0] } ?? [])
+            + AppleScriptRunner.Terminal.allCases.filter { $0 != known }
+        for terminal in order where AppleScriptRunner.shared.call(.focus, in: terminal, argument: tty) {
+            if hostCache.count > 64 { hostCache.removeAll() }
+            hostCache[key] = terminal.rawValue
+            lastTerminal = terminal
+            return (true, terminal.rawValue)
+        }
+        return (activated, nil)
     }
 
-    /// Walks up the process ancestry until a regular GUI app is found.
-    private func guiApp(abovePid start: Int32) -> NSRunningApplication? {
-        var pid = start
-        for _ in 0..<10 {
-            if let app = NSRunningApplication(processIdentifier: pid),
+    private func hostBundleId(tty: String, pid: Int) -> String? {
+        // Keyed by client pid AND tty: a re-attached client has a new pid, and
+        // a tty number can be reused by a different terminal.
+        let key = "\(pid):\(tty)"
+        if let cached = hostCache[key],
+           !NSRunningApplication.runningApplications(withBundleIdentifier: cached).isEmpty {
+            return cached
+        }
+        hostCache[key] = nil
+        guard let app = hostApp(forPid: pid), let id = app.bundleIdentifier else { return nil }
+        hostCache[key] = id
+        return id
+    }
+
+    /// First regular GUI app among the process's ancestors (one `ps` call).
+    private func hostApp(forPid pid: Int) -> NSRunningApplication? {
+        guard let out = Shell.run(.ps, ProcessAncestry.psArguments) else { return nil }
+        for ancestor in ProcessAncestry.parse(out).chain(from: pid) {
+            if let app = NSRunningApplication(processIdentifier: pid_t(ancestor)),
                app.activationPolicy == .regular {
                 return app
             }
-            guard let ppidOut = Shell.run("/bin/ps", ["-o", "ppid=", "-p", String(pid)]),
-                  let ppid = Int32(ppidOut.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  ppid > 1 else { return nil }
-            pid = ppid
         }
         return nil
     }
 
-    /// Focuses the VS Code window whose workspace is the session's cwd; the
-    /// `code` CLI reuses an existing window for a folder it already has open.
-    private func focusVSCodeWindow(cwd: String, app: NSRunningApplication) {
-        let bundledCLI = "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
-        if let code = BinaryLocator.locate("code") {
-            Shell.run(code, [cwd])
-        } else if FileManager.default.isExecutableFile(atPath: bundledCLI) {
-            Shell.run(bundledCLI, [cwd])
-        } else {
-            Shell.run("/usr/bin/open", ["-a", "Visual Studio Code", cwd])
-        }
-        app.activate(options: [.activateIgnoringOtherApps])
+    private func activate(_ app: NSRunningApplication) {
+        DispatchQueue.main.async { app.activate(options: [.activateIgnoringOtherApps]) }
     }
 
-    /// Selects the iTerm2 window + tab + split whose tty hosts the tmux
-    /// client, via iTerm2's AppleScript interface. Returns false when iTerm2
-    /// is not running, the tty is not found, or automation is not permitted.
-    private func focusITermTab(tty: String) -> Bool {
-        runFocusScript(bundleId: "com.googlecode.iterm2", script: """
-        tell application "iTerm2"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    repeat with s in sessions of t
-                        if tty of s is "\(tty)" then
-                            select w
-                            select t
-                            select s
-                            activate
-                            return "ok"
-                        end if
-                    end repeat
-                end repeat
-            end repeat
-        end tell
-        return "not found"
-        """)
-    }
-
-    /// Same for Apple Terminal, whose tabs expose a tty property directly.
-    private func focusAppleTerminalTab(tty: String) -> Bool {
-        runFocusScript(bundleId: "com.apple.Terminal", script: """
-        tell application "Terminal"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    if tty of t is "\(tty)" then
-                        set selected tab of w to t
-                        set index of w to 1
-                        activate
-                        return "ok"
-                    end if
-                end repeat
-            end repeat
-        end tell
-        return "not found"
-        """)
-    }
-
-    /// Runs an AppleScript focuser if its app is running; true only when the
-    /// script found and focused the tty's tab.
-    private func runFocusScript(bundleId: String, script: String) -> Bool {
-        guard NSWorkspace.shared.runningApplications
-            .contains(where: { $0.bundleIdentifier == bundleId }) else { return false }
-        let out = Shell.run("/usr/bin/osascript", ["-e", script])
-        return out?.trimmingCharacters(in: .whitespacesAndNewlines) == "ok"
-    }
-
-    /// No tmux client anywhere (all terminal windows closed). Ask, then open
-    /// a fresh terminal window attached to the target session.
-    private func offerToOpenWindow(attachingTo session: String) {
-        guard Tmux.path != nil else { return }
-        guard confirmOpenWindow(title: "No terminal window is attached to tmux",
-                                message: "Open a new terminal window attached to “\(session)”?")
-        else { return }
-        openTerminalWindow(attachingTo: session)
-    }
-
-    /// Same for herdr: its server keeps running after the window closes.
-    private func offerToOpenHerdrWindow() {
-        guard let herdrPath = Herdr.path else { return }
-        guard confirmOpenWindow(title: "No terminal window is attached to herdr",
-                                message: "Open a new terminal window attached to herdr?")
-        else { return }
-        openTerminalWindow(command: "'" + herdrPath.replacingOccurrences(of: "'", with: "'\\''") + "'")
-    }
-
-    private func confirmOpenWindow(title: String, message: String) -> Bool {
-        guard preferredTerminalBundleId() != nil else { return false }
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: "Open Window")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
-    }
-
-    /// Opens a new iTerm2 / Apple Terminal window running `tmux attach`.
-    @discardableResult
-    func openTerminalWindow(attachingTo session: String) -> Bool {
-        guard let tmuxPath = Tmux.path else { return false }
-        return openTerminalWindow(
-            command: TmuxMapper.attachCommand(tmuxPath: tmuxPath, session: session))
-    }
-
-    /// Opens a new iTerm2 / Apple Terminal window running a shell command.
-    @discardableResult
-    private func openTerminalWindow(command: String) -> Bool {
-        guard let bundleId = preferredTerminalBundleId() else { return false }
-        let attach = command
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script: String
-        if bundleId == "com.googlecode.iterm2" {
-            script = """
-            tell application "iTerm2"
-                activate
-                create window with default profile command "\(attach)"
-            end tell
-            """
-        } else {
-            script = """
-            tell application "Terminal"
-                activate
-                do script "\(attach)"
-            end tell
-            """
-        }
-        return Shell.run("/usr/bin/osascript", ["-e", script]) != nil
-    }
-
-    /// iTerm2 or Apple Terminal — whichever is running, else installed.
-    private func preferredTerminalBundleId() -> String? {
-        let candidates = ["com.googlecode.iterm2", "com.apple.Terminal"]
-        if let running = candidates.first(where: { id in
-            NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == id }
-        }) { return running }
-        return candidates.first {
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
-        }
-    }
-
-    /// Finds the GUI app hosting the attached tmux client by walking up its
-    /// process ancestry; falls back to well-known terminal apps.
-    private func activateTerminal() {
-        if let out = Tmux.run(["list-clients", "-F", "#{client_pid}"]) {
-            for pidLine in out.split(separator: "\n") {
-                guard let pid = Int32(pidLine.trimmingCharacters(in: .whitespaces)) else { continue }
-                if let app = guiApp(abovePid: pid) {
-                    app.activate(options: [.activateIgnoringOtherApps])
-                    return
-                }
-            }
-        }
-        fallbackActivate()
-    }
-
-    private func fallbackActivate() {
+    private func activateFallback() {
         for name in FrontmostWatcher.knownTerminals {
             if let app = NSWorkspace.shared.runningApplications
                 .first(where: { $0.localizedName == name }) {
-                app.activate(options: [.activateIgnoringOtherApps])
+                activate(app)
                 return
             }
         }

@@ -4,9 +4,11 @@ public struct TmuxClient: Equatable, Sendable {
     public let tty: String
     public let pid: Int
     public let sessionName: String
+    /// `#{client_activity}`: epoch seconds of the last input (0 if unknown).
+    public let activity: Int
 
-    public init(tty: String, pid: Int, sessionName: String) {
-        self.tty = tty; self.pid = pid; self.sessionName = sessionName
+    public init(tty: String, pid: Int, sessionName: String, activity: Int = 0) {
+        self.tty = tty; self.pid = pid; self.sessionName = sessionName; self.activity = activity
     }
 }
 
@@ -19,12 +21,20 @@ public struct TmuxPane: Equatable, Sendable {
     public let isActive: Bool
     /// Position of the pane within its window (`#{pane_index}`), for display.
     public let paneIndex: String?
+    /// `#{window_id}` (`@N`): server-unique, shared by every session of a group.
+    public let windowId: String
+    /// `#{session_group}`; empty when the session is not grouped.
+    public let sessionGroup: String
+    /// True when the window is its session's current window.
+    public let windowActive: Bool
 
     public init(tty: String, sessionName: String, windowIndex: String, paneId: String,
-                isActive: Bool = false, paneIndex: String? = nil) {
+                isActive: Bool = false, paneIndex: String? = nil,
+                windowId: String = "", sessionGroup: String = "", windowActive: Bool = false) {
         self.tty = tty; self.sessionName = sessionName
         self.windowIndex = windowIndex; self.paneId = paneId
         self.isActive = isActive; self.paneIndex = paneIndex
+        self.windowId = windowId; self.sessionGroup = sessionGroup; self.windowActive = windowActive
     }
 }
 
@@ -39,23 +49,21 @@ public enum TmuxMapper {
         line.components(separatedBy: sep)
     }
 
-    /// Format string used with `tmux list-panes -a -F`.
-    public static let panesFormat =
-        "#{pane_tty}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_id}\(sep)#{pane_active}\(sep)#{pane_index}"
+    /// Format string used with `tmux list-panes -a -F`. A grouped session
+    /// lists each of its panes once per member session.
+    public static let panesFormat = [
+        "#{pane_tty}", "#{session_name}", "#{window_index}", "#{pane_id}", "#{pane_active}",
+        "#{pane_index}", "#{window_id}", "#{session_group}", "#{window_active}",
+    ].joined(separator: sep)
 
     public static func parsePanes(_ output: String) -> [TmuxPane] {
         output.split(separator: "\n").compactMap { line in
             let parts = fields(line)
-            guard parts.count == 5 || parts.count == 6 else { return nil }
+            guard parts.count == 9, !parts[3].isEmpty else { return nil }
             return TmuxPane(tty: parts[0], sessionName: parts[1], windowIndex: parts[2],
-                            paneId: parts[3], isActive: parts[4] == "1",
-                            paneIndex: parts.count == 6 ? parts[5] : nil)
+                            paneId: parts[3], isActive: parts[4] == "1", paneIndex: parts[5],
+                            windowId: parts[6], sessionGroup: parts[7], windowActive: parts[8] == "1")
         }
-    }
-
-    /// Ids of the panes that are the active pane of their own window.
-    public static func activePaneIds(_ panes: [TmuxPane]) -> Set<String> {
-        Set(panes.filter(\.isActive).map(\.paneId))
     }
 
     /// Parses `ps -o pid=,tty= -p <pids>`; ttys come back as e.g. "ttys001".
@@ -69,38 +77,17 @@ public enum TmuxMapper {
         return map
     }
 
-    /// Format strings for the visibility check and jump targeting.
-    public static let clientsFormat = "#{client_tty}\(sep)#{client_pid}\(sep)#{session_name}"
-    public static let windowsFormat = "#{session_name}\(sep)#{window_index}\(sep)#{window_active}"
+    public static let clientsFormat =
+        ["#{client_tty}", "#{client_pid}", "#{client_session}", "#{client_activity}"]
+        .joined(separator: sep)
 
     public static func parseClients(_ output: String) -> [TmuxClient] {
         output.split(separator: "\n").compactMap { line in
             let parts = fields(line)
-            guard parts.count == 3, !parts[0].isEmpty, let pid = Int(parts[1]) else { return nil }
-            return TmuxClient(tty: parts[0], pid: pid, sessionName: parts[2])
+            guard parts.count == 4, !parts[0].isEmpty, let pid = Int(parts[1]),
+                  let activity = Int(parts[3]) else { return nil }
+            return TmuxClient(tty: parts[0], pid: pid, sessionName: parts[2], activity: activity)
         }
-    }
-
-    /// Returns "session:windowIndex" keys for windows that are the active
-    /// window of a tmux session some client is attached to — i.e. windows
-    /// the user can currently see in a terminal.
-    public static func parseActiveAttachedWindows(attachedSessions: Set<String>,
-                                                  windowsOutput: String) -> Set<String> {
-        let attached = attachedSessions
-        var result = Set<String>()
-        for line in windowsOutput.split(separator: "\n") {
-            let parts = fields(line)
-            guard parts.count == 3, parts[2] == "1", attached.contains(parts[0]) else { continue }
-            result.insert(parts[0] + ":" + parts[1])
-        }
-        return result
-    }
-
-    /// Shell command that attaches a new terminal window to a tmux session,
-    /// with the session name safely single-quoted.
-    public static func attachCommand(tmuxPath: String, session: String) -> String {
-        let quoted = session.replacingOccurrences(of: "'", with: "'\\''")
-        return "\(tmuxPath) attach -t '\(quoted)'"
     }
 
     public static func target(forPid pid: Int, pidTtys: [Int: String], panes: [TmuxPane]) -> TmuxPane? {

@@ -41,19 +41,6 @@ public struct ProcessTable: Sendable {
         return line.isEmpty ? nil : line
     }
 
-    /// True when some ancestor of `pid` (not `pid` itself) has a command
-    /// line matching `predicate`. Unknown pids have no ancestors.
-    public func hasAncestor(of pid: Int, where predicate: (String) -> Bool) -> Bool {
-        var current = procs[pid]?.ppid
-        var steps = 0
-        while let p = current, p > 1, steps < 64, let proc = procs[p] {
-            if predicate(proc.args) { return true }
-            current = proc.ppid
-            steps += 1
-        }
-        return false
-    }
-
     /// Commands a Claude session is running: each Bash tool call is a direct
     /// child `zsh -c source …/shell-snapshots/snapshot-…`. Includes the
     /// foreground command, if any; MCP servers and helpers are not counted.

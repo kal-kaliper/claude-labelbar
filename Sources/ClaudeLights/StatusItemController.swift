@@ -7,41 +7,13 @@ final class StatusItemController: NSObject {
     /// Session to close (the ⌥ alternate of a session row); confirms first.
     var onCloseSession: ((Session) -> Void)?
     var onToggleBar: (() -> Void)?
+    var onToggleExpanded: (() -> Void)?
     var isBarShown: () -> Bool = { true }
-    var onCheckForUpdates: (() -> Void)?
-    var onSaveSessions: (() -> Void)?
-    /// Snapshot names to restore; nil means "Restore All" (resolved off the main thread).
-    var onRestore: (([String]?) -> Void)?
-    var onMenuWillOpen: (() -> Void)?
-    /// Saved snapshot to delete (the ⌥ alternate of a Restore row).
-    var onDeleteSnapshot: ((String) -> Void)?
-    var snapshotMenuEntries: () -> [SnapshotMenuEntry] = { [] }
-    /// Same as the three above, for the Restore ▸ Auto Saved submenu.
-    var onRestoreAuto: (([String]?) -> Void)?
-    var onDeleteAutoSnapshot: ((String) -> Void)?
-    var autoSnapshotMenuEntries: () -> [SnapshotMenuEntry] = { [] }
-    var isAutoSaveOn: () -> Bool = { true }
-    var onToggleAutoSave: (() -> Void)?
-    var onInstallUpdate: (() -> Void)?
-    /// Set when an update is pending, e.g. "v0.3.0"; menu rebuilds on open.
-    var pendingUpdateVersion: String?
-
-    /// Latest account usage; nil until the first fetch succeeds (no meter).
-    var usage: UsageReport? {
-        didSet {
-            refreshButtonImage()
-            if let usage { usageView?.show(usage) } // live while the menu is open
-        }
-    }
-    /// The Usage section's refresh button; the answer comes back via `usage`
-    /// (or `usageRefreshFailed()`).
-    var onRefreshUsage: (() -> Void)?
-    private weak var usageView: UsageMenuView?
-
-    /// Ends the refresh button's busy state when a manual fetch failed.
-    func usageRefreshFailed() { usageView?.refreshFailed() }
-
-    // Variable: the usage meter widens the icon.
+    var isAlwaysExpanded: () -> Bool = { false }
+    var isTranscriptPreviewOn: () -> Bool = { true }
+    var onToggleTranscriptPreview: (() -> Void)?
+    var stripSize: () -> StripScale.Preset = { .medium }
+    var onSetStripSize: ((StripScale.Preset) -> Void)?
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var sessions: [Session] = []
     /// ⌥ submenus of the open menu; items target them weakly.
@@ -58,15 +30,15 @@ final class StatusItemController: NSObject {
         let menu = NSMenu()
         menu.delegate = self // rebuilt on open so toggle states are always live
         item.menu = menu
-        // No effectiveAppearance observer: the meter resolves its ink at draw
-        // time (see UsageMeterIcon), and observing it loops at ~90% CPU.
+        // Never observe the button's effectiveAppearance: setting `image`
+        // makes AppKit redraw, which re-fires the observer (~90% CPU).
     }
 
     func update(sessions: [Session], error: String?) {
         self.sessions = sessions
         self.lastError = error
         aggregate = Aggregate.overall(sessions, hasError: error != nil)
-        item.button?.toolTip = "Claude Lights"
+        item.button?.toolTip = "Claude Label Bar"
         refreshButtonImage()
         // Spin the menu-bar gear only while the aggregate is running, so the
         // timer sleeps whenever nothing is working.
@@ -79,15 +51,8 @@ final class StatusItemController: NSObject {
     }
 
     private func refreshButtonImage() {
-        let disc = StatusIcon.image(for: aggregate, diameter: 17, margin: 1,
-                                    markRotation: spinAngle, monochrome: IconStyle.monochrome)
-        guard let session = usage?.session, let button = item.button else {
-            item.button?.image = disc
-            return
-        }
-        button.image = UsageMeterIcon.image(
-            disc: disc, light: aggregate, rotation: spinAngle, monochrome: IconStyle.monochrome,
-            fraction: session.fractionUsed, stale: usage?.isStale(now: Date()) ?? false)
+        item.button?.image = StatusIcon.image(for: aggregate, diameter: 17, margin: 1,
+                                              markRotation: spinAngle, monochrome: IconStyle.monochrome)
     }
 
     private func startSpinner() {
@@ -111,24 +76,6 @@ final class StatusItemController: NSObject {
     }
 
     private func populate(_ menu: NSMenu, error: String?) {
-        if let v = pendingUpdateVersion {
-            let up = NSMenuItem(title: "⬆︎ Update to \(v)…",
-                                action: #selector(installUpdate), keyEquivalent: "")
-            up.target = self
-            menu.addItem(up)
-            menu.addItem(.separator())
-        }
-        if let usage, !UsageMenu.rows(usage, now: Date()).isEmpty {
-            let view = UsageMenuView(width: Self.ageColumn + UsageMenuView.leading) { [weak self] in
-                self?.onRefreshUsage?()
-            }
-            view.show(usage)
-            usageView = view
-            let mi = NSMenuItem()
-            mi.view = view
-            menu.addItem(mi)
-            menu.addItem(.separator())
-        }
         if let error {
             menu.addItem(disabledItem(error, indented: !sessions.isEmpty))
         } else if sessions.isEmpty {
@@ -175,39 +122,43 @@ final class StatusItemController: NSObject {
         }
         menu.addItem(.separator())
 
-        let save = NSMenuItem(title: "Save Sessions", action: #selector(saveSessions), keyEquivalent: "")
-        save.target = self
-        save.image = Self.spacerImage
-        menu.addItem(save)
-
-        let restore = NSMenuItem(title: "Restore", action: nil, keyEquivalent: "")
-        restore.image = Self.spacerImage
-        let sub = NSMenu()
-        let auto = NSMenuItem(title: "Auto Saved", action: nil, keyEquivalent: "")
-        let autoSub = NSMenu()
-        let autoToggle = NSMenuItem(title: "Auto Save", action: #selector(toggleAutoSave),
-                                    keyEquivalent: "")
-        autoToggle.target = self
-        autoToggle.state = isAutoSaveOn() ? .on : .off
-        autoSub.addItem(autoToggle)
-        autoSub.addItem(.separator())
-        addSnapshotEntries(autoSnapshotMenuEntries(), to: autoSub,
-                           restore: #selector(restoreAutoItem(_:)),
-                           delete: #selector(deleteAutoSnapshotItem(_:)))
-        auto.submenu = autoSub
-        sub.addItem(auto)
-        sub.addItem(.separator())
-        addSnapshotEntries(snapshotMenuEntries(), to: sub,
-                           restore: #selector(restoreItem(_:)),
-                           delete: #selector(deleteSnapshotItem(_:)))
-        restore.submenu = sub
-        menu.addItem(restore)
-        menu.addItem(.separator())
-
-        let toggle = NSMenuItem(title: "Show Light Bar", action: #selector(toggleBar), keyEquivalent: "")
+        let toggle = NSMenuItem(title: "Show strip", action: #selector(toggleBar), keyEquivalent: "")
         toggle.target = self
         toggle.image = isBarShown() ? Self.checkOnImage : Self.spacerImage
         menu.addItem(toggle)
+
+        let expanded = NSMenuItem(title: "Always expanded", action: #selector(toggleExpanded), keyEquivalent: "")
+        expanded.target = self
+        expanded.image = isAlwaysExpanded() ? Self.checkOnImage : Self.spacerImage
+        menu.addItem(expanded)
+
+        let preview = NSMenuItem(title: "Show transcript preview on hover",
+                                 action: #selector(toggleTranscriptPreview), keyEquivalent: "")
+        preview.target = self
+        preview.image = isTranscriptPreviewOn() ? Self.checkOnImage : Self.spacerImage
+        menu.addItem(preview)
+
+        let glow = NSMenuItem(title: "Highlight window after jump",
+                              action: #selector(toggleFocusGlow), keyEquivalent: "")
+        glow.target = self
+        glow.image = FocusGlowController.isEnabled ? Self.checkOnImage : Self.spacerImage
+        menu.addItem(glow)
+
+        let size = NSMenuItem(title: "Strip size", action: nil, keyEquivalent: "")
+        size.image = Self.spacerImage
+        let sizeMenu = NSMenu()
+        for preset in StripScale.Preset.allCases {
+            let mi = NSMenuItem(title: preset.title, action: #selector(pickStripSize(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = preset.rawValue
+            mi.state = stripSize() == preset ? .on : .off
+            sizeMenu.addItem(mi)
+        }
+        size.submenu = sizeMenu
+        menu.addItem(size)
+
+        let hotkey = disabledItem("Hotkey: ⌃⌥Space pins the strip open", indented: true)
+        menu.addItem(hotkey)
 
         let notifications = NSMenuItem(title: "Notifications", action: nil, keyEquivalent: "")
         notifications.image = Self.spacerImage
@@ -237,14 +188,6 @@ final class StatusItemController: NSObject {
         login.image = SMAppService.mainApp.status == .enabled
             ? Self.checkOnImage : Self.spacerImage
         menu.addItem(login)
-
-        let check = NSMenuItem(title: "Check for Updates…",
-                               action: #selector(checkForUpdates), keyEquivalent: "")
-        if Bundle.main.bundleIdentifier != nil {
-            check.target = self
-        } // else: left targetless -> disabled under `swift run` (no bundle)
-        check.image = Self.spacerImage
-        menu.addItem(check)
 
         let about = NSMenuItem(title: "About",
                                action: #selector(showAbout), keyEquivalent: "")
@@ -309,33 +252,6 @@ final class StatusItemController: NSObject {
         return out
     }
 
-    /// Snapshot rows, each with a ⌥ delete alternate, then the footer.
-    private func addSnapshotEntries(_ entries: [SnapshotMenuEntry], to sub: NSMenu,
-                                    restore: Selector, delete: Selector) {
-        var footerStarted = false
-        for entry in entries {
-            let isFooter = entry.title == SnapshotMenu.restoreAllTitle
-                || entry.title == SnapshotMenu.deleteHint
-            if isFooter, !footerStarted { sub.addItem(.separator()); footerStarted = true }
-            let mi = NSMenuItem(title: entry.title,
-                                action: entry.enabled ? restore : nil,
-                                keyEquivalent: "")
-            mi.target = entry.enabled ? self : nil
-            mi.isEnabled = entry.enabled
-            mi.representedObject = entry.restoreName // nil → Restore All
-            sub.addItem(mi)
-            if let name = entry.deleteName {
-                // Shown in place of the row above while ⌥ is held.
-                let del = NSMenuItem(title: "Delete “\(name)”…", action: delete, keyEquivalent: "")
-                del.target = self
-                del.representedObject = name
-                del.isAlternate = true
-                del.keyEquivalentModifierMask = .option
-                sub.addItem(del)
-            }
-        }
-    }
-
     private func disabledItem(_ title: String, indented: Bool = false) -> NSMenuItem {
         let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         mi.isEnabled = false
@@ -350,37 +266,18 @@ final class StatusItemController: NSObject {
 
     @objc private func toggleBar() { onToggleBar?() }
 
-    @objc private func quitApp() { NSApp.terminate(nil) }
-
-    @objc private func installUpdate() { onInstallUpdate?() }
-
-    @objc private func checkForUpdates() { onCheckForUpdates?() }
-
-    @objc private func saveSessions() { onSaveSessions?() }
-
-    @objc private func restoreItem(_ sender: NSMenuItem) {
-        if let name = sender.representedObject as? String {
-            onRestore?([name])
-        } else {
-            onRestore?(nil)
+    @objc private func pickStripSize(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let p = StripScale.Preset(rawValue: raw) {
+            onSetStripSize?(p)
         }
     }
+    @objc private func toggleTranscriptPreview() { onToggleTranscriptPreview?() }
 
-    @objc private func deleteSnapshotItem(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        onDeleteSnapshot?(name)
-    }
+    @objc private func toggleFocusGlow() { FocusGlowController.isEnabled.toggle() }
 
-    @objc private func restoreAutoItem(_ sender: NSMenuItem) {
-        onRestoreAuto?((sender.representedObject as? String).map { [$0] })
-    }
+    @objc private func toggleExpanded() { onToggleExpanded?() }
 
-    @objc private func deleteAutoSnapshotItem(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        onDeleteAutoSnapshot?(name)
-    }
-
-    @objc private func toggleAutoSave() { onToggleAutoSave?() }
+    @objc private func quitApp() { NSApp.terminate(nil) }
 
     @objc private func showAbout() {
         // LSUIElement apps have no Dock presence; activate or the panel
@@ -398,9 +295,6 @@ final class StatusItemController: NSObject {
         refreshButtonImage() // tray icon restyles at once; menu rebuilds on open
     }
 
-    /// Demo/testing hook: pops the tray menu open as if clicked.
-    func openMenu() { item.button?.performClick(nil) }
-
     @objc private func toggleLogin() {
         if SMAppService.mainApp.status == .enabled {
             try? SMAppService.mainApp.unregister()
@@ -416,7 +310,6 @@ extension StatusItemController: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         detailMenus = []
-        onMenuWillOpen?()
         populate(menu, error: lastError)
     }
 }

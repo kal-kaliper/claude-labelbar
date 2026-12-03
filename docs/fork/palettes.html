@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Label bar palettes</title>
+<style>
+  body{background:#fff;color:#222;font:15px -apple-system,system-ui,sans-serif;margin:32px;max-width:1300px}
+  h1{font-size:20px;margin:0 0 6px} p.note{color:#666;margin:0 0 28px}
+  h2{font-size:16px;margin:28px 0 4px} p.desc{color:#555;margin:0 0 10px}
+  .strip{background:#000;border-radius:0 0 18px 18px;padding:14px 16px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+  .pill{display:flex;align-items:center;gap:8px;height:32px;padding:0 14px 0 8px;border-radius:16px;font-size:16px;font-weight:500;white-space:nowrap}
+  .pill.fallback{opacity:.6}
+  .pill.focused{box-shadow:0 0 0 2px #fff}
+  .dot{width:12px;height:12px;border-radius:50%;flex:none}
+  .w{background:#e6a23c}.d{background:#3cb371}.r{background:#e5484d}.g{background:#9aa0a6}
+  .ratio{font-size:12px;color:#888;margin-top:6px}
+</style></head><body>
+<h1>Label bar: palette options</h1>
+<p class="note">Each strip shows example sessions at Medium size (16 pt). Faded pills = never renamed; white outline = focused session. Status dots: amber working, green done, red waiting, grey idle. All four keep text readable; they differ in how much colour shows.</p>
+<div id="out"></div>
+<script>
+const sessions=[["webapp","w",1],["api","d",0,1],["docs","w"],["mobile-src-worktrees","g",1],["billing","r"],["infra","d"],["notes","w"]];
+const HUES=[200,265,10,150,38,320,220,175,25,240];
+const palettes=[
+ ["E. Muted dusk","Low-saturation dark fills, soft white text. Hue is a hint, not a shout.",
+  h=>({bg:`hsl(${h} 22% 24%)`,fg:"#ECECEC"})],
+ ["F. Tinted glass","Hue at low opacity over the black strip with a faint matching border; text a pale tint of the same hue.",
+  h=>({bg:`hsla(${h} 60% 55% / .16)`,fg:`hsl(${h} 45% 85%)`,bd:`hsla(${h} 60% 65% / .35)`})],
+ ["G. Accent edge","Neutral charcoal pills; colour only as a slim left edge. Calmest; the label does the work.",
+  h=>({bg:"#1E1F22",fg:"#E6E6E6",edge:`hsl(${h} 45% 58%)`})],
+ ["H. Coloured text","Charcoal pills with the label itself in a soft hue. Subtle but still quick to tell apart.",
+  h=>({bg:"#1E1F22",fg:`hsl(${h} 40% 76%)`})],
+];
+function lum(h){const c=[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)/255).map(v=>v<=.03928?v/12.92:Math.pow((v+.055)/1.055,2.4));return .2126*c[0]+.7152*c[1]+.0722*c[2]}
+function hex(h){return h.length===4?"#"+[...h.slice(1)].map(x=>x+x).join(""):h}
+function cr(a,b){const x=lum(hex(a)),y=lum(hex(b));return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)}
+const out=document.getElementById("out");
+function pill(st,label,cls,dot){const e=st.edge?`border-left:3px solid ${st.edge};padding-left:8px;`:"";const bd=st.bd?`box-shadow:inset 0 0 0 1px ${st.bd};`:"";
+ return `<div class="pill ${cls}" style="background:${st.bg};color:${st.fg};${e}${bd}">${dot?`<span class="dot ${dot}"></span>`:""}${label}</div>`}
+for(const [name,desc,f] of palettes){
+  let h=`<h2>${name}</h2><p class="desc">${desc}</p><div class="strip">`;
+  sessions.forEach(([l,s,fb,foc],i)=>{h+=pill(f(HUES[i]),l,(fb?"fallback ":"")+(foc?"focused":""),s)});
+  h+=`</div><div class="strip" style="margin-top:6px;border-radius:12px">`;
+  HUES.forEach((hu,i)=>{h+=pill(f(hu),"colour "+(i+1),"",null)});
+  h+=`</div><div class="ratio">All 10 colours in the second row.</div>`;
+  out.insertAdjacentHTML("beforeend",h);
+}
+</script></body></html>

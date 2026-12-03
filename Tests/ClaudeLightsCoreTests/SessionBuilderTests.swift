@@ -130,6 +130,44 @@ final class SessionBuilderTests: XCTestCase {
         XCTAssertEqual(sessions.map(\.displayName), ["Assistant", "Fix the parser", "Loop"])
     }
 
+    func testStripLabelUsesRenameNeverTheAITitle() {
+        var renamed = makeRecord(pid: 2, cwd: "/Users/dev/beta", status: "idle", name: "Assistant")
+        renamed.nameSource = "user"
+        var derived = makeRecord(pid: 3, cwd: "/Users/dev/gamma", status: "idle", name: "gamma-1f")
+        derived.nameSource = "derived"
+        let plain = makeRecord(pid: 4, cwd: "/Users/dev/delta", status: "idle")
+        let sessions = SessionBuilder.build(
+            records: [renamed, derived, plain], pidTtys: [:], panes: [],
+            titles: ["s2": "Comments from review", "s3": "Fix the parser", "s4": "Third title"])
+        // Rename wins and is not a fallback.
+        XCTAssertEqual(sessions[0].stripLabel, "Assistant")
+        XCTAssertFalse(sessions[0].stripLabelIsFallback)
+        XCTAssertEqual(sessions[0].userName, "Assistant")
+        XCTAssertEqual(sessions[0].title, "Comments from review")
+        // No rename: project dir, flagged as fallback; the AI title is never used.
+        XCTAssertEqual(sessions[1].stripLabel, "gamma")
+        XCTAssertTrue(sessions[1].stripLabelIsFallback)
+        XCTAssertNil(sessions[1].userName)
+        XCTAssertEqual(sessions[2].stripLabel, "delta")
+        XCTAssertTrue(sessions[2].stripLabelIsFallback)
+        for s in sessions { XCTAssertNotEqual(s.stripLabel, s.title) }
+        // The tray menu keeps preferring the AI title over the project dir.
+        XCTAssertEqual(sessions[1].displayName, "Fix the parser")
+    }
+
+    func testTooltipShowsAITitleAboveSummary() {
+        var renamed = makeRecord(pid: 2, cwd: "/Users/dev/beta", status: "idle", name: "Assistant")
+        renamed.nameSource = "user"
+        let plain = makeRecord(pid: 3, cwd: "/Users/dev/gamma", status: "idle")
+        let sessions = SessionBuilder.build(records: [renamed, plain], pidTtys: [:], panes: [],
+                                            titles: ["s2": "Comments from review"])
+        let now = Date()
+        XCTAssertEqual(sessions[0].tooltipText(now: now),
+                       "Comments from review\n" + sessions[0].summaryLine(now: now))
+        // No AI title: just the summary.
+        XCTAssertEqual(sessions[1].tooltipText(now: now), sessions[1].summaryLine(now: now))
+    }
+
     func testUserRenameOnBackgroundTwinWins() {
         // The freshest record of a backgrounded session carries the newest name.
         var stale = AgentRecord(pid: 10, cwd: "/Users/dev/app", kind: "interactive",

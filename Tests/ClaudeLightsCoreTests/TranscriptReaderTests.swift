@@ -7,28 +7,6 @@ final class TranscriptReaderTests: XCTestCase {
         XCTAssertEqual(url.path, "/Users/dev/.claude/projects/-Users-dev-my-app/abc.jsonl")
     }
 
-    func testWaitingDescriptionPrefersLastAssistantText() {
-        let lines = [
-            #"{"type":"user","message":{"content":"hi"}}"#,
-            #"{"type":"assistant","message":{"content":[{"type":"text","text":"Old answer"}]}}"#,
-            #"{"type":"assistant","message":{"content":[{"type":"text","text":"Shall I delete the branch?"}]}}"#,
-            #"{"type":"user","message":{"content":"..."}}"#,
-        ]
-        XCTAssertEqual(TranscriptReader.waitingDescription(fromJSONLines: lines), "Shall I delete the branch?")
-    }
-
-    func testWaitingDescriptionToolUseOnly() {
-        let lines = [
-            #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#,
-        ]
-        XCTAssertEqual(TranscriptReader.waitingDescription(fromJSONLines: lines), "Wants to run: Bash")
-    }
-
-    func testWaitingDescriptionNoneForGarbage() {
-        XCTAssertNil(TranscriptReader.waitingDescription(fromJSONLines: ["nope", "{}"]))
-        XCTAssertNil(TranscriptReader.waitingDescription(fromJSONLines: []))
-    }
-
     func testTruncateFlattensAndLimits() {
         let long = String(repeating: "a", count: 150) + "\nnext line"
         let out = TranscriptReader.truncate(long, max: 100)

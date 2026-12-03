@@ -29,33 +29,6 @@ public enum TranscriptReader {
         return lines
     }
 
-    /// Walks lines backwards for the newest assistant entry; returns its last
-    /// text block, or the tool names it tried to use.
-    public static func waitingDescription(fromJSONLines lines: [String]) -> String? {
-        for line in lines.reversed() {
-            guard let data = line.data(using: .utf8),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  obj["type"] as? String == "assistant",
-                  let message = obj["message"] as? [String: Any],
-                  let content = message["content"] as? [[String: Any]] else { continue }
-            var toolNames: [String] = []
-            var lastText: String?
-            for block in content {
-                switch block["type"] as? String {
-                case "text":
-                    if let t = block["text"] as? String,
-                       !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastText = t }
-                case "tool_use":
-                    if let n = block["name"] as? String { toolNames.append(n) }
-                default: break
-                }
-            }
-            if let t = lastText { return truncate(t) }
-            if !toolNames.isEmpty { return "Wants to run: " + toolNames.joined(separator: ", ") }
-        }
-        return nil
-    }
-
     /// The AI-generated session title (the one `/resume` and `/status` show).
     /// Stored as {"type":"ai-title","aiTitle":"..."} lines appended to the
     /// transcript; the newest occurrence wins.

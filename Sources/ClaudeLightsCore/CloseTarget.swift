@@ -4,16 +4,13 @@ import Foundation
 public enum CloseTarget: Equatable, Sendable {
     /// Claude's own tmux pane (`%N`); other panes of the window stay.
     case tmuxPane(id: String)
-    /// Claude's own herdr pane.
-    case herdrPane(id: String)
     /// The iTerm2 / Terminal tab whose tty is Claude's own (not in tmux).
     case terminalTab(tty: String)
-    /// Nothing to remove (e.g. VS Code): only the process ends.
+    /// Nothing to remove (no terminal known): only the process ends.
     case processOnly
 
     public static func `for`(_ session: Session) -> CloseTarget {
         if let pane = session.tmuxPane { return .tmuxPane(id: pane) }
-        if let pane = session.herdrPane { return .herdrPane(id: pane) }
         if let tty = session.tty { return .terminalTab(tty: tty) }
         return .processOnly
     }
@@ -25,8 +22,6 @@ public enum CloseTarget: Equatable, Sendable {
             let place = [session.tmuxSession, session.tmuxWindow].compactMap { $0 }.joined(separator: ":")
             let named = place.isEmpty ? "" : " (\(place))"
             return "Claude will be stopped and its tmux pane\(named) closed. Other panes in that window stay open."
-        case .herdrPane:
-            return "Claude will be stopped and its herdr pane closed."
         case .terminalTab:
             return "Claude will be stopped and its terminal tab closed."
         case .processOnly:
@@ -42,7 +37,6 @@ public extension Session {
             let index = tmuxPaneIndex.map { ".\($0)" } ?? ""
             return "tmux: \(tmuxSession):\(tmuxWindow)\(index)"
         }
-        if let herdrPane { return "herdr: \(herdrPane)" }
         return tty == nil ? "No terminal" : "Terminal tab"
     }
 }

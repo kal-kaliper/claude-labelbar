@@ -13,8 +13,12 @@ public struct Session: Identifiable, Equatable, Sendable {
     public let tmuxWindow: String?
     public let tmuxPane: String?
     public let waitingFor: String?
-    /// AI-generated session title from the transcript, if any.
+    /// AI-generated session title from the transcript, if any. Never the
+    /// user's `/rename` (that is `userName`).
     public let title: String?
+    /// The name the user gave the session with `/rename` (registry `name`
+    /// with `nameSource == "user"`), if any.
+    public let userName: String?
     /// True when the session's tmux window is on screen in front of the user.
     public let isOnScreen: Bool
     /// Claude Code version reported by the session's registry record.
@@ -25,8 +29,6 @@ public struct Session: Identifiable, Equatable, Sendable {
     /// terminal session this is the terminal tab's own tty; inside tmux it is
     /// the pane pty (use tmux fields for jumping there instead).
     public let tty: String?
-    /// herdr pane id (e.g. "w5:p1") when the session runs inside herdr.
-    public let herdrPane: String?
     /// Every live registry pid of the session: the interactive one first,
     /// then e.g. the bg record of a backgrounded session. Close ends them all.
     public let pids: [Int]
@@ -36,15 +38,25 @@ public struct Session: Identifiable, Equatable, Sendable {
     /// set by the poller after building.
     public var backgroundTasks: Int = 0
 
-    /// Primary display label: the AI title when available, else the project dir name.
-    public var displayName: String { title ?? projectName }
+    /// Tray-menu and notification label: the `/rename` name, else the AI
+    /// title, else the project dir name.
+    public var displayName: String { userName ?? title ?? projectName }
+
+    /// The label on the notch strip pill: the `/rename` name, else the project
+    /// dir name. The AI title is never shown there.
+    public var stripLabel: String { userName ?? projectName }
+
+    /// True when the pill falls back to the project dir (never renamed), so
+    /// the UI can dim it.
+    public var stripLabelIsFallback: Bool { userName == nil }
 
     public init(id: String, pid: Int, cwd: String, projectName: String, derivedName: String,
                 light: LightState, statusText: String, statusUpdatedAt: Date?,
                 tmuxSession: String?, tmuxWindow: String?, tmuxPane: String? = nil,
-                waitingFor: String? = nil, title: String? = nil, isOnScreen: Bool = false,
+                waitingFor: String? = nil, title: String? = nil, userName: String? = nil,
+                isOnScreen: Bool = false,
                 version: String? = nil, startedAt: Double? = nil, tty: String? = nil,
-                herdrPane: String? = nil, pids: [Int]? = nil, tmuxPaneIndex: String? = nil) {
+                pids: [Int]? = nil, tmuxPaneIndex: String? = nil) {
         self.id = id; self.pid = pid; self.cwd = cwd
         self.projectName = projectName; self.derivedName = derivedName
         self.light = light; self.statusText = statusText
@@ -52,14 +64,21 @@ public struct Session: Identifiable, Equatable, Sendable {
         self.tmuxSession = tmuxSession; self.tmuxWindow = tmuxWindow
         self.tmuxPane = tmuxPane
         self.waitingFor = waitingFor
-        self.title = title; self.isOnScreen = isOnScreen; self.version = version
+        self.title = title; self.userName = userName; self.isOnScreen = isOnScreen; self.version = version
         self.startedAt = startedAt; self.tty = tty
-        self.herdrPane = herdrPane
         self.pids = pids ?? [pid]; self.tmuxPaneIndex = tmuxPaneIndex
     }
 }
 
 public extension Session {
+    /// Hover tooltip of a strip pill: the AI title (when there is one and it
+    /// is not already the label) above the one-line summary.
+    func tooltipText(now: Date = Date()) -> String {
+        let summary = summaryLine(now: now)
+        guard let title, title != stripLabel else { return summary }
+        return "\(title)\n\(summary)"
+    }
+
     /// One-line hover summary shown by the floating bar's custom tooltip.
     /// Idle sessions get an explicit idle duration ("Idle for 12m").
     func summaryLine(now: Date = Date()) -> String {
@@ -72,7 +91,7 @@ public extension Session {
             let age = AgeFormatter.string(from: statusUpdatedAt, now: now)
             if !age.isEmpty { line += " · \(age)" }
         }
-        if tmuxSession == nil, herdrPane == nil { line += " · not in tmux" }
+        if tmuxSession == nil { line += " · not in tmux" }
         return line
     }
 }
@@ -93,10 +112,10 @@ public extension Session {
         var parts = [statusText]
         if let waitingFor {
             parts.append(waitingFor)
-        } else if title != nil {
+        } else if userName != nil || title != nil {
             parts.append(projectName) // untitled rows already show it as the title
         }
-        if tmuxSession == nil, herdrPane == nil { parts.append("not in tmux") }
+        if tmuxSession == nil { parts.append("not in tmux") }
         // While working, the count includes the foreground command.
         if backgroundTasks > 0, light != .yellow { parts.append("⚙\(backgroundTasks)") }
         return MenuRow(title: displayName, subtitle: parts.joined(separator: " · "),
@@ -111,8 +130,7 @@ public enum SessionBuilder {
                              seenIds: Set<String> = [],
                              titles: [String: String] = [:],
                              visibleIds: Set<String> = [],
-                             newIds: Set<String> = [],
-                             herdrAgents: [HerdrAgent] = []) -> [Session] {
+                             newIds: Set<String> = []) -> [Session] {
         // A session moved to the background keeps a stale interactive record
         // alongside a live bg record under the same sessionId: group them.
         var groups: [String: [AgentRecord]] = [:]
@@ -152,12 +170,12 @@ public enum SessionBuilder {
                     tmuxWindow: pane?.windowIndex,
                     tmuxPane: pane?.paneId,
                     waitingFor: primary.waitingFor,
-                    title: userName(primary) ?? userName(anchor) ?? titles[id],
+                    title: titles[id],
+                    userName: userName(primary) ?? userName(anchor),
                     isOnScreen: visibleIds.contains(id),
                     version: primary.version ?? anchor.version,
                     startedAt: anchor.startedAt,
                     tty: pidTtys[pid],
-                    herdrPane: herdrAgents.first { $0.sessionId == id }?.paneId,
                     pids: [pid] + group.compactMap(\.pid).filter { $0 != pid }.sorted(),
                     tmuxPaneIndex: pane?.paneIndex)
             }

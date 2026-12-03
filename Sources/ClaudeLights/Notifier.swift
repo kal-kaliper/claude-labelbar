@@ -29,7 +29,6 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     var onJump: ((String) -> Void)?
-    var onInstallUpdate: (() -> Void)?
     private var authorized = false
     /// UNUserNotificationCenter traps when the process has no bundle (swift run).
     private let hasBundle = Bundle.main.bundleIdentifier != nil
@@ -43,29 +42,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    func notify(_ session: Session, description: String?) {
-        post(session, title: "\(session.projectName) needs you",
-             body: description ?? "Waiting for your input")
+    /// Title is the session label, body its state: no transcript text.
+    func notify(_ session: Session) {
+        post(session, title: session.displayName, body: "Waiting for you")
     }
 
-    func notifyDone(_ session: Session, description: String?) {
-        post(session, title: "\(session.projectName) is done",
-             body: description ?? "Finished working")
+    func notifyDone(_ session: Session) {
+        post(session, title: session.displayName, body: "Done")
     }
 
-    func notifyUpdate(version: String) {
-        guard hasBundle, authorized else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Claude Lights \(version) is available"
-        content.body = "Click to update and relaunch."
-        if Notifier.soundsEnabled { content.sound = .default }
-        content.userInfo = ["update": version]
-        let request = UNNotificationRequest(identifier: "update-\(version)",
-                                            content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
-    }
-
-    /// Plain informational banner (save/restore results); not clickable.
+    /// Plain informational banner (Close errors); not clickable.
     /// Removed from Notification Center shortly after, so action results
     /// don't pile up there.
     func notifyInfo(title: String, body: String) {
@@ -92,8 +78,6 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         let content = UNMutableNotificationContent()
         content.title = title
-        let subtitle = session.title ?? session.derivedName
-        if !subtitle.isEmpty { content.subtitle = subtitle }
         content.body = body
         if !silent { content.sound = .default }
         content.userInfo = ["sessionId": session.id]
@@ -104,9 +88,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        if response.notification.request.content.userInfo["update"] != nil {
-            onInstallUpdate?()
-        } else if let id = response.notification.request.content.userInfo["sessionId"] as? String {
+        if let id = response.notification.request.content.userInfo["sessionId"] as? String {
             onJump?(id)
         }
         completionHandler()

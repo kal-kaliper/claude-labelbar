@@ -1,7 +1,10 @@
 #!/bin/bash
-# Builds ClaudeLights.app from the SwiftPM release binary.
+# Builds ClaudeLabelBar.app from the SwiftPM release binary.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Refuse to build if the sources contain network / updater / debug-hook code.
+"$(dirname "$0")/check-no-network.sh"
 
 # Universal binary so Intel Macs work too.
 swift build -c release --arch arm64 --arch x86_64
@@ -15,8 +18,8 @@ BIN=.build/out/Products/Release/ClaudeLights
     exit 1
 }
 
-APP=build/ClaudeLights.app
-rm -rf "$APP"
+APP=build/ClaudeLabelBar.app
+if [ -e "$APP" ]; then /usr/bin/trash "$APP"; fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/ClaudeLights"
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -26,18 +29,18 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>me.honghao.ClaudeLights</string>
-    <key>CFBundleName</key><string>Claude Lights</string>
+    <key>CFBundleIdentifier</key><string>local.claudelabelbar.ClaudeLabelBar</string>
+    <key>CFBundleName</key><string>Claude Label Bar</string>
     <key>CFBundleExecutable</key><string>ClaudeLights</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.9.0</string>
-    <key>CFBundleVersion</key><string>13</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Claude Lights focuses the iTerm2 tab that hosts the Claude session you clicked.</string>
+    <string>Claude Label Bar focuses the Terminal or iTerm2 tab that hosts the Claude session you clicked.</string>
 </dict>
 </plist>
 PLIST
